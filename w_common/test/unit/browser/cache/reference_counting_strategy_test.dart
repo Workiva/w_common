@@ -67,57 +67,88 @@ void main() {
     group('when a get fails', () {
       final error = StateError('Factory Error');
 
-      test('should discard references held by a failed getAsync', () async {
+      test('should keep references held by a failed getAsync until released',
+          () async {
         final completer = Completer<Object>();
         final gets = [
           cache.getAsync(notCachedId, () => completer.future),
           cache.getAsync(notCachedId, () => completer.future),
         ];
-        expect(referenceCountingStrategy.referenceCount(notCachedId), 2);
 
         final expectations =
             gets.map((get) => expectLater(get, throwsA(same(error))));
         completer.completeError(error);
         await Future.wait(expectations);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 2);
 
-        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+        await cache.release(notCachedId);
+        await cache.release(notCachedId);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 0);
       });
 
-      test('should discard references held by a failed get', () async {
+      test('should keep the reference held by a failed get', () async {
         await expectLater(
             cache.get(notCachedId, () => throw error), throwsA(same(error)));
 
-        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
       });
 
       test(
-          'should count references to a retried value from zero and remove '
-          'it when its last reference is released', () async {
+          'should not remove a retried value when a failed get is released '
+          'after the retry', () async {
         final retriedValue = Object();
-        cache.didRemove
-            .listen(expectAsync1((CacheContext<dynamic, dynamic> context) {
-          expect(context.id, notCachedId);
-          expect(context.value, same(retriedValue));
-        }));
+        final removedValues = <Object?>[];
+        cache.didRemove.listen((context) => removedValues.add(context.value));
 
-        await expectLater(cache.getAsync(notCachedId, () async => throw error),
-            throwsA(same(error)));
-        await cache.getAsync(notCachedId, () async => retriedValue);
+        // Consumers A and B both get the value and the factory fails.
+        final completer = Completer<Object>();
+        final getA = cache.getAsync(notCachedId, () => completer.future);
+        final getB = cache.getAsync(notCachedId, () => completer.future);
+        final expectations = [
+          expectLater(getA, throwsA(same(error))),
+          expectLater(getB, throwsA(same(error))),
+        ];
+        completer.completeError(error);
+        await Future.wait(expectations);
+
+        // B retries before A releases its failed get.
+        expect(await cache.getAsync(notCachedId, () async => retriedValue),
+            same(retriedValue));
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 3);
+
+        await cache.release(notCachedId); // A's failed get
+        await cache.release(notCachedId); // B's failed get
+        await pumpEventQueue();
         expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+        expect(removedValues, isEmpty);
 
-        await cache.release(notCachedId);
+        await cache.release(notCachedId); // B's retried get
+        await pumpEventQueue();
         expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+        expect(removedValues, [same(retriedValue)]);
       });
 
-      test('should ignore a release of the failed identifier', () async {
+      test('should call valueFactory again after the failed get is released',
+          () async {
         await expectLater(cache.getAsync(notCachedId, () async => throw error),
             throwsA(same(error)));
-
         await cache.release(notCachedId);
-        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 0);
 
-        await cache.getAsync(notCachedId, () async => Object());
+        final value = Object();
+        expect(
+            await cache.getAsync(notCachedId, () async => value), same(value));
         expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+      });
+
+      test('should reset the reference count when the failed entry is removed',
+          () async {
+        await expectLater(cache.getAsync(notCachedId, () async => throw error),
+            throwsA(same(error)));
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+
+        await cache.remove(notCachedId);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
       });
     });
 

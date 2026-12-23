@@ -4,10 +4,8 @@ import 'package:w_common/src/common/cache/cache.dart';
 
 /// Maintains the number of references to an instance of a cache value.
 ///
-/// Each [Cache.get] or [Cache.getAsync] adds a reference and each
-/// [Cache.release] removes one. A get that completes with an error holds no
-/// reference: the [Cache] evicts the failed entry and its reference count is
-/// discarded, so it should not be released.
+/// Each [Cache.get] or [Cache.getAsync] adds a reference, including one that
+/// completes with an error, and each [Cache.release] removes one.
 class ReferenceCountingStrategy<TIdentifier, TValue>
     extends CachingStrategy<TIdentifier, TValue> {
   Map<TIdentifier, int> _count = <TIdentifier, int>{};
