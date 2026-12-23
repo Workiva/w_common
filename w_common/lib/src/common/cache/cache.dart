@@ -193,6 +193,13 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
   ///     // which was returned by `_superLongCall` the first time `get` was called.
   ///     var values = Future.wait([a, b, c]);
   ///
+  /// If [valueFactory] throws, every pending call for [id] completes with that
+  /// same error and the entry is evicted from the [Cache] so that a subsequent
+  /// call invokes a value factory again. Eviction of a failed entry does not
+  /// call [CachingStrategy.onWillRemove] or [CachingStrategy.onDidRemove] and
+  /// does not emit [didRemove] or [didUpdate] events, as no value was ever
+  /// added to the [Cache].
+  ///
   /// If the [Cache] [isOrWillBeDisposed] then a [StateError] is thrown.
   @mustCallSuper
   Future<TValue> get(TIdentifier id, Func<TValue> valueFactory) {
@@ -210,7 +217,8 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
 
     // Install Future value
     final Completer<TValue> completer = Completer<TValue>();
-    _cache[id] = completer.future;
+    final Future<TValue> cachedValue = _evictOnError(id, completer.future);
+    _cache[id] = cachedValue;
     try {
       final TValue value = valueFactory.call();
 
@@ -222,7 +230,7 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
       completer.completeError(error, stackTrace);
     }
 
-    return _cache[id]!;
+    return cachedValue;
   }
 
   /// Returns a value from the cache for a given [TIdentifier].
@@ -276,21 +284,13 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
     }
 
     // Install Future value
-    late final Future<TValue> cachedValue;
-    cachedValue = valueFactory.call().then((TValue value) async {
-      await _cachingStrategy.onDidGet(id, value);
-      _didUpdateController.add(CacheContext(id, value));
-      return value;
-    }).catchError((Object error, StackTrace stackTrace) {
-      // Evict before the error is delivered so that any get issued after
-      // callers observe the error invokes a value factory again. The identity
-      // check avoids evicting a value installed after this one was removed.
-      if (identical(_cache[id], cachedValue)) {
-        _cache.remove(id);
-        _isReleased.remove(id);
-      }
-      Error.throwWithStackTrace(error, stackTrace);
-    });
+    final Future<TValue> cachedValue = _evictOnError(
+        id,
+        valueFactory.call().then((TValue value) async {
+          await _cachingStrategy.onDidGet(id, value);
+          _didUpdateController.add(CacheContext(id, value));
+          return value;
+        }));
     _cache[id] = cachedValue;
 
     return cachedValue;
@@ -403,6 +403,24 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
       return callBackResult.then((_) => true);
     }
     return Future<bool>.value(true);
+  }
+
+  /// Returns a future that completes like [value] and, if [value] completes
+  /// with an error, evicts it from the cache before the error is delivered.
+  ///
+  /// The returned future must be the one stored in [_cache] for [id]; eviction
+  /// only happens while that is still the case so that a value installed after
+  /// this one was removed is not evicted.
+  Future<TValue> _evictOnError(TIdentifier id, Future<TValue> value) {
+    late final Future<TValue> cachedValue;
+    cachedValue = value.catchError((Object error, StackTrace stackTrace) {
+      if (identical(_cache[id], cachedValue)) {
+        _cache.remove(id);
+        _isReleased.remove(id);
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    return cachedValue;
   }
 
   void _throwWhenDisposed(String op) {

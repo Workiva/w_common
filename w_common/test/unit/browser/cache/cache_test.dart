@@ -284,6 +284,111 @@ void main() {
         });
       });
 
+      group('when factory throws', () {
+        test('should call valueFactory on the next get', () async {
+          final error = StateError('Factory Error');
+          await expectLater(
+              cache.get(notCachedId, () => throw error), throwsA(same(error)));
+
+          final value = await cache.get(notCachedId, () => notCachedValue);
+          expect(value, same(notCachedValue));
+        });
+
+        test(
+            'should complete successive synchronous get calls with the same '
+            'error without calling valueFactory again', () async {
+          final error = StateError('Factory Error');
+          var factoryCallCount = 0;
+          Object valueFactory() {
+            factoryCallCount++;
+            throw error;
+          }
+
+          final expectations = [
+            cache.get(notCachedId, valueFactory),
+            cache.get(notCachedId, valueFactory),
+            cache.get(notCachedId, valueFactory),
+          ].map((pendingGet) => expectLater(pendingGet, throwsA(same(error))));
+          await Future.wait(expectations);
+          expect(factoryCallCount, 1);
+
+          final value = await cache.get(notCachedId, () => notCachedValue);
+          expect(value, same(notCachedValue));
+        });
+
+        test(
+            'should complete a get issued from within valueFactory with the '
+            'same error', () async {
+          final error = StateError('Factory Error');
+          var didCallInnerValueFactory = false;
+          late Future<Object> innerGet;
+
+          final outerGet = cache.get(notCachedId, () {
+            innerGet = cache.get(notCachedId, () {
+              didCallInnerValueFactory = true;
+              return notCachedValue;
+            });
+            throw error;
+          });
+
+          await Future.wait([
+            expectLater(outerGet, throwsA(same(error))),
+            expectLater(innerGet, throwsA(same(error))),
+          ]);
+          expect(didCallInnerValueFactory, isFalse);
+        });
+
+        test(
+            'should not evict a value installed after the failed value was '
+            'removed', () async {
+          final error = StateError('Factory Error');
+          final failingGet = cache.get(notCachedId, () => throw error);
+          unawaited(cache.remove(notCachedId));
+          final replacementGet = cache.get(notCachedId, () => notCachedValue);
+
+          await expectLater(failingGet, throwsA(same(error)));
+          expect(await replacementGet, same(notCachedValue));
+
+          var didCallValueFactory = false;
+          final value = await cache.get(notCachedId, () {
+            didCallValueFactory = true;
+            return Object();
+          });
+          expect(didCallValueFactory, isFalse);
+          expect(value, same(notCachedValue));
+        });
+
+        test(
+            'should not call removal lifecycle methods or dispatch didRemove '
+            'or didUpdate events', () async {
+          final mockCachingStrategy = MockCachingStrategy();
+          final childCache = Cache(mockCachingStrategy);
+          childCache.didRemove.listen(
+              expectAsync1((CacheContext<dynamic, dynamic> _) {}, count: 0));
+          childCache.didUpdate.listen(
+              expectAsync1((CacheContext<dynamic, dynamic> _) {}, count: 0));
+
+          await expectLater(
+              childCache.get(notCachedId, () => throw StateError('Error')),
+              throwsStateError);
+          expect(childCache.liveKeys, isNot(contains(notCachedId)));
+
+          verifyNever(() => mockCachingStrategy.onWillRemove(any()));
+          verifyNever(() => mockCachingStrategy.onDidRemove(any(), any()));
+        });
+
+        test('should still report the error as uncaught if it is not handled',
+            () async {
+          final error = StateError('Factory Error');
+          final uncaughtError = Completer<Object>();
+          runZonedGuarded(() {
+            cache.get(notCachedId, () => throw error);
+          }, (Object e, StackTrace _) => uncaughtError.complete(e));
+
+          expect(await uncaughtError.future, same(error));
+        });
+      });
+
       test(
           'should call valueFactory on the next getAsync if onDidGet '
           'completes with an error', () async {
