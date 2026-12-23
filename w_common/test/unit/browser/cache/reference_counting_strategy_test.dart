@@ -13,6 +13,8 @@
 // limitations under the License.
 @TestOn('browser')
 
+import 'dart:async';
+
 import 'package:test/test.dart';
 import 'package:w_common/src/common/cache/cache.dart';
 import 'package:w_common/src/common/cache/reference_counting_strategy.dart';
@@ -44,6 +46,78 @@ void main() {
         expect(referenceCountingStrategy.referenceCount(cachedId), 1);
         await cache.remove(cachedId);
         expect(referenceCountingStrategy.referenceCount(cachedId), isNull);
+      });
+
+      test(
+          'should not reset the reference count of a value installed while '
+          'the removal is pending', () async {
+        final completer = Completer<Object>();
+        final firstGet = cache.getAsync(notCachedId, () => completer.future);
+        final remove = cache.remove(notCachedId);
+        final secondGet = cache.getAsync(notCachedId, () async => Object());
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+
+        completer.complete(Object());
+        await Future.wait([firstGet, remove, secondGet]);
+
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+      });
+    });
+
+    group('when a get fails', () {
+      final error = StateError('Factory Error');
+
+      test('should discard references held by a failed getAsync', () async {
+        final completer = Completer<Object>();
+        final gets = [
+          cache.getAsync(notCachedId, () => completer.future),
+          cache.getAsync(notCachedId, () => completer.future),
+        ];
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 2);
+
+        final expectations =
+            gets.map((get) => expectLater(get, throwsA(same(error))));
+        completer.completeError(error);
+        await Future.wait(expectations);
+
+        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+      });
+
+      test('should discard references held by a failed get', () async {
+        await expectLater(
+            cache.get(notCachedId, () => throw error), throwsA(same(error)));
+
+        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+      });
+
+      test(
+          'should count references to a retried value from zero and remove '
+          'it when its last reference is released', () async {
+        final retriedValue = Object();
+        cache.didRemove
+            .listen(expectAsync1((CacheContext<dynamic, dynamic> context) {
+          expect(context.id, notCachedId);
+          expect(context.value, same(retriedValue));
+        }));
+
+        await expectLater(cache.getAsync(notCachedId, () async => throw error),
+            throwsA(same(error)));
+        await cache.getAsync(notCachedId, () async => retriedValue);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
+
+        await cache.release(notCachedId);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+      });
+
+      test('should ignore a release of the failed identifier', () async {
+        await expectLater(cache.getAsync(notCachedId, () async => throw error),
+            throwsA(same(error)));
+
+        await cache.release(notCachedId);
+        expect(referenceCountingStrategy.referenceCount(notCachedId), isNull);
+
+        await cache.getAsync(notCachedId, () async => Object());
+        expect(referenceCountingStrategy.referenceCount(notCachedId), 1);
       });
     });
 
