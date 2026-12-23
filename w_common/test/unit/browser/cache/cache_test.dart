@@ -254,8 +254,8 @@ void main() {
         });
 
         test(
-            'should not call removal lifecycle methods or dispatch didRemove '
-            'or didUpdate events', () async {
+            'should call onWillRemove but not onDidRemove or dispatch '
+            'didRemove or didUpdate events', () async {
           final mockCachingStrategy = MockCachingStrategy();
           final childCache = Cache(mockCachingStrategy);
           childCache.didRemove.listen(
@@ -268,8 +268,46 @@ void main() {
                   notCachedId, () async => throw StateError('Factory Error')),
               throwsStateError);
 
-          verifyNever(() => mockCachingStrategy.onWillRemove(any()));
+          verify(() => mockCachingStrategy.onWillRemove(notCachedId)).called(1);
           verifyNever(() => mockCachingStrategy.onDidRemove(any(), any()));
+        });
+
+        test(
+            'should not call onWillRemove again if the failed value was '
+            'already removed', () async {
+          final mockCachingStrategy = MockCachingStrategy();
+          final childCache = Cache(mockCachingStrategy);
+          final completer = Completer<Object>();
+          final failingGet =
+              childCache.getAsync(notCachedId, () => completer.future);
+          final remove = childCache.remove(notCachedId);
+          verify(() => mockCachingStrategy.onWillRemove(notCachedId)).called(1);
+
+          completer.completeError(StateError('Async Factory Error'));
+          await expectLater(failingGet, throwsStateError);
+          await remove;
+
+          verifyNever(() => mockCachingStrategy.onWillRemove(any()));
+        });
+
+        test('should evict the failed value even if onWillRemove throws',
+            () async {
+          final strategyError = StateError('onWillRemove Error');
+          final mockCachingStrategy = MockCachingStrategy();
+          final childCache = Cache(mockCachingStrategy);
+          when(() => mockCachingStrategy.onWillRemove(any()))
+              .thenThrow(strategyError);
+          when(() => mockCachingStrategy.onDidGet(any(), any()))
+              .thenAnswer((_) => Future.value());
+
+          await expectLater(
+              childCache.getAsync(
+                  notCachedId, () async => throw StateError('Factory Error')),
+              throwsA(same(strategyError)));
+
+          final value = await childCache.getAsync(
+              notCachedId, () async => notCachedValue);
+          expect(value, same(notCachedValue));
         });
 
         test('should still report the error as uncaught if it is not handled',
@@ -359,8 +397,8 @@ void main() {
         });
 
         test(
-            'should not call removal lifecycle methods or dispatch didRemove '
-            'or didUpdate events', () async {
+            'should call onWillRemove but not onDidRemove or dispatch '
+            'didRemove or didUpdate events', () async {
           final mockCachingStrategy = MockCachingStrategy();
           final childCache = Cache(mockCachingStrategy);
           childCache.didRemove.listen(
@@ -373,7 +411,7 @@ void main() {
               throwsStateError);
           expect(childCache.liveKeys, isNot(contains(notCachedId)));
 
-          verifyNever(() => mockCachingStrategy.onWillRemove(any()));
+          verify(() => mockCachingStrategy.onWillRemove(notCachedId)).called(1);
           verifyNever(() => mockCachingStrategy.onDidRemove(any(), any()));
         });
 

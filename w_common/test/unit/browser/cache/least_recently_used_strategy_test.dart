@@ -81,6 +81,36 @@ void main() {
           await cache.release('$j');
         }
       });
+
+      test(
+          'release of an item whose getAsync failed should not affect removal '
+          'of released items when storing $i most recently used items',
+          () async {
+        const failedId = 'failedId';
+        final retriedValue = Object();
+        final removedIds = <Object?>[];
+        cache.didRemove.listen((context) => removedIds.add(context.id));
+
+        final completer = Completer<Object>();
+        final failedGet = cache.getAsync(failedId, () => completer.future);
+        final failedRelease = cache.release(failedId);
+        completer.completeError(StateError('Async factory error'));
+        await expectLater(failedGet, throwsStateError);
+        await failedRelease;
+
+        // A retried value for the failed id is live and must not be removed.
+        expect(await cache.getAsync(failedId, () async => retriedValue),
+            same(retriedValue));
+
+        await cache.release(expectedId);
+        for (var j in Iterable<int>.generate(i)) {
+          await cache.release('$j');
+        }
+        await pumpEventQueue();
+
+        expect(removedIds, [expectedId]);
+        expect(cache.liveKeys, contains(failedId));
+      });
     }
   });
 }

@@ -70,7 +70,8 @@ class CachingStrategy<TIdentifier, TValue> {
   /// Custom logic to be executed after a [Cache.remove].
   ///
   /// This indicates that the [TIdentifier], [TValue] pair are no longer in the
-  /// cache.
+  /// cache. It is not called when the removed entry never resolved to a value,
+  /// for example when its value factory failed.
   Future<Null> onDidRemove(TIdentifier id, TValue value) async {}
 
   /// Custom logic to be executed before a [Cache.get] or [Cache.getAsync].
@@ -79,7 +80,12 @@ class CachingStrategy<TIdentifier, TValue> {
   /// Custom logic to be executed before a [Cache.release].
   void onWillRelease(TIdentifier id) {}
 
-  /// Custom logic to be executed before a [Cache.remove].
+  /// Custom logic to be executed before a [Cache.remove], or before the [Cache]
+  /// evicts an entry whose value factory failed in [Cache.get] or
+  /// [Cache.getAsync].
+  ///
+  /// [onDidRemove] is not called after an eviction because no value was ever
+  /// added to the cache.
   void onWillRemove(TIdentifier id) {}
 }
 
@@ -195,10 +201,12 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
   ///
   /// If [valueFactory] throws, every pending call for [id] completes with that
   /// same error and the entry is evicted from the [Cache] so that a subsequent
-  /// call invokes a value factory again. Eviction of a failed entry does not
-  /// call [CachingStrategy.onWillRemove] or [CachingStrategy.onDidRemove] and
-  /// does not emit [didRemove] or [didUpdate] events, as no value was ever
-  /// added to the [Cache].
+  /// call invokes a value factory again. Eviction calls
+  /// [CachingStrategy.onWillRemove] so the caching strategy can discard any
+  /// state for [id], but does not call [CachingStrategy.onDidRemove] or emit
+  /// [didRemove] or [didUpdate] events, as no value was ever added to the
+  /// [Cache]. A call that completes with an error holds no reference to a
+  /// value, so it does not need a matching [release].
   ///
   /// If the [Cache] [isOrWillBeDisposed] then a [StateError] is thrown.
   @mustCallSuper
@@ -264,9 +272,11 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
   /// [CachingStrategy.onDidGet]) completes with an error, every pending call
   /// for [id] completes with that same error and the entry is evicted from the
   /// [Cache] so that a subsequent call invokes a value factory again. Eviction
-  /// of a failed entry does not call [CachingStrategy.onWillRemove] or
-  /// [CachingStrategy.onDidRemove] and does not emit [didRemove] or
-  /// [didUpdate] events, as no value was ever added to the [Cache].
+  /// calls [CachingStrategy.onWillRemove] so the caching strategy can discard
+  /// any state for [id], but does not call [CachingStrategy.onDidRemove] or
+  /// emit [didRemove] or [didUpdate] events, as no value was ever added to the
+  /// [Cache]. A call that completes with an error holds no reference to a
+  /// value, so it does not need a matching [release].
   ///
   /// If the [Cache] [isOrWillBeDisposed] then a [StateError] is thrown.
   @mustCallSuper
@@ -415,8 +425,12 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
     late final Future<TValue> cachedValue;
     cachedValue = value.catchError((Object error, StackTrace stackTrace) {
       if (identical(_cache[id], cachedValue)) {
-        _cache.remove(id);
         _isReleased.remove(id);
+        try {
+          _cachingStrategy.onWillRemove(id);
+        } finally {
+          _cache.remove(id);
+        }
       }
       Error.throwWithStackTrace(error, stackTrace);
     });
