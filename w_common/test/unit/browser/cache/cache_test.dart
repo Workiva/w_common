@@ -151,6 +151,158 @@ void main() {
         completer.complete(value2);
         expect(await futureGet2, isNot(same(await futureGet1)));
       });
+
+      group('when async factory completes with an error', () {
+        test('should call valueFactory on the next getAsync', () async {
+          final error = StateError('Async Factory Error');
+          await expectLater(
+              cache.getAsync(notCachedId, () async => throw error),
+              throwsA(same(error)));
+
+          final value =
+              await cache.getAsync(notCachedId, () async => notCachedValue);
+          expect(value, same(notCachedValue));
+        });
+
+        test(
+            'should complete pending getAsync calls with the same error '
+            'without calling valueFactory again', () async {
+          final error = StateError('Async Factory Error');
+          final completer = Completer<Object>();
+          var factoryCallCount = 0;
+          Future<Object> valueFactory() {
+            factoryCallCount++;
+            return completer.future;
+          }
+
+          final pendingGets = [
+            cache.getAsync(notCachedId, valueFactory),
+            cache.getAsync(notCachedId, valueFactory),
+            cache.getAsync(notCachedId, valueFactory),
+          ];
+          expect(factoryCallCount, 1);
+
+          final expectations = pendingGets
+              .map(
+                  (pendingGet) => expectLater(pendingGet, throwsA(same(error))))
+              .toList();
+          completer.completeError(error);
+          await Future.wait(expectations);
+          expect(factoryCallCount, 1);
+
+          final value =
+              await cache.getAsync(notCachedId, () async => notCachedValue);
+          expect(value, same(notCachedValue));
+        });
+
+        test('should remove identifier from liveKeys and releasedKeys',
+            () async {
+          final completer = Completer<Object>();
+          final liveGet = cache.getAsync(notCachedId, () => completer.future);
+          const releasedId = '3';
+          final releasedCompleter = Completer<Object>();
+          final releasedGet =
+              cache.getAsync(releasedId, () => releasedCompleter.future);
+          final release = cache.release(releasedId);
+          expect(cache.liveKeys, contains(notCachedId));
+          expect(cache.releasedKeys, contains(releasedId));
+
+          final expectations = [
+            expectLater(liveGet, throwsStateError),
+            expectLater(releasedGet, throwsStateError),
+          ];
+          completer.completeError(StateError('Async Factory Error'));
+          releasedCompleter.completeError(StateError('Async Factory Error'));
+          await Future.wait(expectations);
+          await release;
+
+          expect(cache.liveKeys, isNot(contains(notCachedId)));
+          expect(cache.releasedKeys, isNot(contains(releasedId)));
+          expect(await cache.liveValues, [cachedValue]);
+        });
+
+        test('should return false from applyToItem', () async {
+          await expectLater(
+              cache.getAsync(
+                  notCachedId, () async => throw StateError('Factory Error')),
+              throwsStateError);
+          expect(await cache.applyToItem(notCachedId, (_) {}), isFalse);
+        });
+
+        test(
+            'should not evict a value installed after the failed value was '
+            'removed', () async {
+          final error = StateError('Async Factory Error');
+          final failingCompleter = Completer<Object>();
+          final failingGet =
+              cache.getAsync(notCachedId, () => failingCompleter.future);
+          unawaited(cache.remove(notCachedId));
+          final replacementGet =
+              cache.getAsync(notCachedId, () async => notCachedValue);
+          expect(await replacementGet, same(notCachedValue));
+
+          failingCompleter.completeError(error);
+          await expectLater(failingGet, throwsA(same(error)));
+
+          var didCallValueFactory = false;
+          final value = await cache.getAsync(notCachedId, () async {
+            didCallValueFactory = true;
+            return Object();
+          });
+          expect(didCallValueFactory, isFalse);
+          expect(value, same(notCachedValue));
+        });
+
+        test(
+            'should not call removal lifecycle methods or dispatch didRemove '
+            'or didUpdate events', () async {
+          final mockCachingStrategy = MockCachingStrategy();
+          final childCache = Cache(mockCachingStrategy);
+          childCache.didRemove.listen(
+              expectAsync1((CacheContext<dynamic, dynamic> _) {}, count: 0));
+          childCache.didUpdate.listen(
+              expectAsync1((CacheContext<dynamic, dynamic> _) {}, count: 0));
+
+          await expectLater(
+              childCache.getAsync(
+                  notCachedId, () async => throw StateError('Factory Error')),
+              throwsStateError);
+
+          verifyNever(() => mockCachingStrategy.onWillRemove(any()));
+          verifyNever(() => mockCachingStrategy.onDidRemove(any(), any()));
+        });
+
+        test('should still report the error as uncaught if it is not handled',
+            () async {
+          final error = StateError('Async Factory Error');
+          final uncaughtError = Completer<Object>();
+          runZonedGuarded(() {
+            cache.getAsync(notCachedId, () async => throw error);
+          }, (Object e, StackTrace _) => uncaughtError.complete(e));
+
+          expect(await uncaughtError.future, same(error));
+        });
+      });
+
+      test(
+          'should call valueFactory on the next getAsync if onDidGet '
+          'completes with an error', () async {
+        final error = StateError('onDidGet Error');
+        final mockCachingStrategy = MockCachingStrategy();
+        final childCache = Cache(mockCachingStrategy);
+        when(() => mockCachingStrategy.onDidGet(any(), any()))
+            .thenAnswer((_) => Future.error(error));
+
+        await expectLater(
+            childCache.getAsync(notCachedId, () async => cachedValue),
+            throwsA(same(error)));
+
+        when(() => mockCachingStrategy.onDidGet(any(), any()))
+            .thenAnswer((_) => Future.value());
+        final value =
+            await childCache.getAsync(notCachedId, () async => notCachedValue);
+        expect(value, same(notCachedValue));
+      });
     });
 
     group('remove', () {

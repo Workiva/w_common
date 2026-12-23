@@ -252,6 +252,14 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
   ///     // called.
   ///     var values = Future.wait([a, b, c]);
   ///
+  /// If the future returned by [valueFactory] (or the caching strategy's
+  /// [CachingStrategy.onDidGet]) completes with an error, every pending call
+  /// for [id] completes with that same error and the entry is evicted from the
+  /// [Cache] so that a subsequent call invokes a value factory again. Eviction
+  /// of a failed entry does not call [CachingStrategy.onWillRemove] or
+  /// [CachingStrategy.onDidRemove] and does not emit [didRemove] or
+  /// [didUpdate] events, as no value was ever added to the [Cache].
+  ///
   /// If the [Cache] [isOrWillBeDisposed] then a [StateError] is thrown.
   @mustCallSuper
   Future<TValue> getAsync(TIdentifier id, Func<Future<TValue>> valueFactory) {
@@ -268,13 +276,24 @@ class Cache<TIdentifier, TValue> extends Object with Disposable {
     }
 
     // Install Future value
-    _cache[id] = valueFactory.call().then((TValue value) async {
+    late final Future<TValue> cachedValue;
+    cachedValue = valueFactory.call().then((TValue value) async {
       await _cachingStrategy.onDidGet(id, value);
       _didUpdateController.add(CacheContext(id, value));
       return value;
+    }).catchError((Object error, StackTrace stackTrace) {
+      // Evict before the error is delivered so that any get issued after
+      // callers observe the error invokes a value factory again. The identity
+      // check avoids evicting a value installed after this one was removed.
+      if (identical(_cache[id], cachedValue)) {
+        _cache.remove(id);
+        _isReleased.remove(id);
+      }
+      Error.throwWithStackTrace(error, stackTrace);
     });
+    _cache[id] = cachedValue;
 
-    return _cache[id]!;
+    return cachedValue;
   }
 
   /// Marks a [TIdentifier] [TValue] pair as eligible for removal.
